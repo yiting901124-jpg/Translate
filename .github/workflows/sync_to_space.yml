@@ -4,7 +4,7 @@ name: Sync to Hugging Face Space
 # on every push to main (or manually from the Actions tab).
 #
 # Setup (once): GitHub repo → Settings → Secrets and variables → Actions →
-#   New repository secret, name: HF_TOKEN, value: a Hugging Face token with "write" access
+#   New repository secret, name: HF_TOKEN (or TRANSLATE), value: a Hugging Face token with "write" access
 #   (https://huggingface.co/settings/tokens).
 
 on:
@@ -23,7 +23,7 @@ jobs:
 
       - name: Check HF_TOKEN secret
         env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN || secrets.TRANSLATE }}
         run: |
           if [ -z "$HF_TOKEN" ]; then
             echo "::error::HF_TOKEN secret is missing. Add it under Settings → Secrets and variables → Actions."
@@ -41,7 +41,7 @@ jobs:
 
       - name: Upload to Hugging Face Space
         env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN || secrets.TRANSLATE }}
         run: |
           pip install --quiet "huggingface_hub>=0.24"
           python - <<'EOF'
