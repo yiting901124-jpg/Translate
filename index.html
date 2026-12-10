@@ -4,6 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>吉卜力森林語音助理</title>
+    <link rel="manifest" href="./manifest.webmanifest">
+    <meta name="theme-color" content="#2f6f4e">
     <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
@@ -183,5 +185,14 @@
     <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/ort.all.min.js"></script>
     <script src="vad.js?v=1"></script>
     <script type="module" src="app.js?v=75"></script>
+    <script>
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('./sw.js').catch((err) => {
+                    console.error('Service Worker 註冊失敗:', err);
+                });
+            });
+        }
+    </script>
 </body>
 </html>
