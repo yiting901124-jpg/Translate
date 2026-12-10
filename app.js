@@ -63,6 +63,19 @@ const progressFill = document.getElementById('progressFill');
 const progressText = document.getElementById('progressText');
 const vadCheckbox = document.getElementById('vadCheckbox');
 const gpuInfo = document.getElementById('gpuInfo');
+const srtBtn = document.getElementById('srtBtn');
+const progressBar = document.getElementById('progressBar');
+const waveformSlider = document.getElementById('waveformSlider');
+const meadow = document.getElementById('meadow');
+const meadowCanvas = document.getElementById('meadowCanvas');
+const recTimer = document.getElementById('recTimer');
+const toast = document.getElementById('toast');
+const toastText = document.getElementById('toastText');
+const toastAction = document.getElementById('toastAction');
+
+// Finished segments of the last run: [{ start, end, text }] (seconds) — used for TXT / SRT export
+let transcriptSegments = [];
+let vadAvailable = true;
 
 // Recording state
 let mediaRecorder = null;
@@ -81,7 +94,46 @@ function showProgress(show) {
 
 function updateProgress(progress, text) {
     progressFill.style.width = `${progress}%`;
+    progressBar.setAttribute('aria-valuenow', String(Math.round(progress)));
     progressText.textContent = text;
+}
+
+function escapeHtml(str) {
+    return str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// ---------- Toast with optional undo ([web-design-guidelines]: aria-live + undo for destructive actions) ----------
+let toastTimer = null;
+function showToast(message, { actionLabel, onAction, duration = 2600 } = {}) {
+    clearTimeout(toastTimer);
+    toastText.textContent = message;
+    toast.hidden = false;
+    toast.classList.add('show');
+    if (actionLabel && onAction) {
+        toastAction.textContent = actionLabel;
+        toastAction.hidden = false;
+        toastAction.onclick = () => { onAction(); hideToast(); };
+    } else {
+        toastAction.hidden = true;
+        toastAction.onclick = null;
+    }
+    toastTimer = setTimeout(hideToast, duration);
+}
+function hideToast() {
+    toast.classList.remove('show');
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 250);
+}
+
+// ---------- URL reflects state ([web-design-guidelines]): ?task=translate_en ----------
+function restoreTaskFromUrl() {
+    const task = new URLSearchParams(location.search).get('task');
+    if (task && TASK_PROMPTS[task]) promptSelect.value = task;
+}
+function syncTaskToUrl() {
+    const url = new URL(location.href);
+    if (promptSelect.value === 'transcribe') url.searchParams.delete('task');
+    else url.searchParams.set('task', promptSelect.value);
+    history.replaceState(null, '', url);
 }
 
 // Check WebGPU support
@@ -114,14 +166,14 @@ async function initModels() {
     if (isModelLoading) return;
     isModelLoading = true;
 
-    setStatus('loading', '正在載入處理器...');
+    setStatus('loading', '正在載入處理器…');
 
     try {
         await checkWebGPU();
 
         processor = await AutoProcessor.from_pretrained(MODEL_ID);
 
-        setStatus('loading', '正在下載模型...');
+        setStatus('loading', '正在下載模型…');
         progressFill.style.width = '0%';
         let lastProgressUpdate = 0;
         const fileProgress = {};
@@ -147,7 +199,7 @@ async function initModels() {
                     progressFill.style.width = `${pct}%`;
                     const mb = (totalLoaded / 1e6).toFixed(0);
                     const totalMb = (totalSize / 1e6).toFixed(0);
-                    setStatus('loading', `正在下載模型... ${mb} / ${totalMb} MB`);
+                    setStatus('loading', `正在下載模型… ${mb} / ${totalMb} MB`);
                 }
             },
         });
@@ -195,8 +247,17 @@ async function initModels() {
         model._merge_input_ids_with_audio_features = patchedMerge;
         Object.getPrototypeOf(model)._merge_input_ids_with_audio_features = patchedMerge;
 
-        setStatus('loading', '正在載入語音偵測模型...');
-        await loadVAD();
+        setStatus('loading', '正在載入語音偵測模型…');
+        try {
+            await loadVAD();
+        } catch (vadError) {
+            // VAD is optional: fall back to transcribing the whole clip as one segment
+            console.warn('VAD unavailable, falling back to single segment:', vadError);
+            vadAvailable = false;
+            vadCheckbox.checked = false;
+            vadCheckbox.disabled = true;
+            vadCheckbox.closest('label').title = '語音分段模型載入失敗，將整段音檔一次轉寫';
+        }
 
         progressFill.style.width = '0%';
         setStatus('ready', '準備就緒 - 請錄音或上傳音檔');
@@ -276,9 +337,11 @@ async function transcribe() {
         return;
     }
 
-    setStatus('processing', '正在處理音檔...');
+    setStatus('processing', '正在處理音檔…');
     transcribeBtn.disabled = true;
     transcriptionAborted = false;
+    transcriptSegments = [];
+    setExportEnabled(false);
     outputText.textContent = '';
     transcriptCard.style.display = 'block';
     showProgress(true);
@@ -286,8 +349,8 @@ async function transcribe() {
     try {
         // Get speech segments using VAD, or treat entire audio as one segment
         let segments;
-        if (vadCheckbox.checked) {
-            updateProgress(5, '正在偵測語音段落...');
+        if (vadCheckbox.checked && vadAvailable) {
+            updateProgress(5, '正在偵測語音段落…');
             segments = await getSpeechSegments(currentAudioData, SAMPLE_RATE);
             console.log(`VAD found ${segments.length} segment(s)`);
         } else {
@@ -297,8 +360,7 @@ async function transcribe() {
         // Start audio playback immediately
         audioPlayer.currentTime = 0;
         audioPlayer.play();
-        playBtn.querySelector('.play-icon').style.display = 'none';
-        playBtn.querySelector('.pause-icon').style.display = 'block';
+        setPlayIcon(true);
         const playbackStartTime = performance.now() / 1000;
 
         // Process and display segments in sync with audio
@@ -330,18 +392,18 @@ async function transcribe() {
 
             const timestamp = formatTimestamp(seg.start);
             const makeRow = (ts, text) => `<div class="transcript-row"><span class="timestamp">${ts}</span><span class="transcript-text">${text}</span></div>`;
+            const isLive = (html) => html.replace('class="transcript-row"', 'class="transcript-row is-live"');
 
             // Transcribe with streaming display
             const segmentText = await transcribeSegment(audioSegment, (partial) => {
-                const escaped = partial.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                const rows = [...displayedResults, makeRow(timestamp, escaped)];
+                const rows = [...displayedResults, isLive(makeRow(timestamp, escapeHtml(partial)))];
                 outputText.innerHTML = rows.join('');
                 outputText.scrollTop = outputText.scrollHeight;
             });
 
             if (segmentText.trim()) {
-                const escaped = segmentText.trim().replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                displayedResults.push(makeRow(timestamp, escaped));
+                displayedResults.push(makeRow(timestamp, escapeHtml(segmentText.trim())));
+                transcriptSegments.push({ start: seg.start, end: seg.end, text: segmentText.trim() });
                 outputText.innerHTML = displayedResults.join('');
                 outputText.scrollTop = outputText.scrollHeight;
             }
@@ -349,16 +411,20 @@ async function transcribe() {
 
         // Final output
         if (displayedResults.length === 0) {
-            outputText.innerHTML = '<span style="color: #94a3b8;">(未偵測到語音)</span>';
+            outputText.innerHTML = '<p class="empty-state">這段音檔裡沒有聽到說話聲。換一段更清楚的錄音，或關掉「自動語音分段」再試一次。</p>';
+        } else if (!transcriptionAborted) {
+            // In case the last row was left mid-stream
+            outputText.innerHTML = displayedResults.join('');
         }
-        copyBtn.disabled = false;
+        setExportEnabled(transcriptSegments.length > 0);
 
         showProgress(false);
+        updateProgress(0, '');
         setStatus('ready', '轉寫完成');
 
     } catch (error) {
         console.error('Transcription failed:', error);
-        setStatus('error', `錯誤：${error.message}`);
+        setStatus('error', `轉寫失敗：${error.message}。請重新整理頁面後再試一次。`);
         showProgress(false);
     }
 
@@ -382,13 +448,15 @@ async function startRecording() {
 
         mediaRecorder = new MediaRecorder(stream);
         audioChunks = [];
+        startMeadow(stream);
 
         mediaRecorder.ondataavailable = (event) => {
             audioChunks.push(event.data);
         };
 
         mediaRecorder.onstop = async () => {
-            const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
+            stopMeadow();
+            const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
             const audioUrl = URL.createObjectURL(audioBlob);
             audioPlayer.src = audioUrl;
             audioPreview.style.display = 'flex';
@@ -402,17 +470,18 @@ async function startRecording() {
 
         mediaRecorder.start();
         isRecording = true;
-        setStatus('recording', '錄音中...');
+        setStatus('recording', '錄音中…');
 
         // Update button UI
         recordBtn.querySelector('.mic-icon').style.display = 'none';
         recordBtn.querySelector('.stop-icon').style.display = 'block';
-        recordBtn.querySelector('span').textContent = '停止';
+        recordBtn.querySelector('.tile-label').textContent = '停止錄音';
+        recordBtn.setAttribute('aria-pressed', 'true');
         recordBtn.classList.add('recording');
 
     } catch (error) {
         console.error('Recording failed:', error);
-        setStatus('error', '麥克風權限被拒絕');
+        setStatus('error', '無法使用麥克風。請在網址列左側的權限設定中允許麥克風，或改用「上傳音檔」。');
     }
 }
 
@@ -425,7 +494,8 @@ function stopRecording() {
         // Update button UI
         recordBtn.querySelector('.mic-icon').style.display = 'block';
         recordBtn.querySelector('.stop-icon').style.display = 'none';
-        recordBtn.querySelector('span').textContent = '錄音';
+        recordBtn.querySelector('.tile-label').textContent = '開始錄音';
+        recordBtn.setAttribute('aria-pressed', 'false');
         recordBtn.classList.remove('recording');
     }
 }
@@ -460,7 +530,7 @@ async function processAudioBlob(blob) {
 
     } catch (error) {
         console.error('Audio processing failed:', error);
-        setStatus('error', '音檔處理失敗');
+        setStatus('error', '無法讀取這個音檔。請改用 WAV、MP3、M4A 或 WebM 格式。');
     }
 }
 
@@ -494,8 +564,9 @@ async function handleFileDrop(event) {
     inputCard.classList.remove('drag-over');
 
     const file = event.dataTransfer.files[0];
+    if (audioFile.disabled) return; // models still loading
     if (!file || !file.type.startsWith('audio/')) {
-        setStatus('error', '請拖入音檔');
+        setStatus('error', '拖進來的不是音檔。請拖入 WAV、MP3、M4A 等音訊檔案。');
         return;
     }
     await loadAudioFile(file);
@@ -503,7 +574,7 @@ async function handleFileDrop(event) {
 
 // Common file loading logic
 async function loadAudioFile(file) {
-    setStatus('processing', '正在處理音檔...');
+    setStatus('processing', '正在處理音檔…');
 
     const audioUrl = URL.createObjectURL(file);
     audioPlayer.src = audioUrl;
@@ -580,21 +651,28 @@ function updateAudioTime() {
     if (duration > 0) {
         audioTime.textContent = `${formatTime(current)} / ${formatTime(duration)}`;
         waveformProgress.style.width = `${(current / duration) * 100}%`;
+        waveformSlider.setAttribute('aria-valuemax', String(Math.round(duration)));
+        waveformSlider.setAttribute('aria-valuenow', String(Math.round(current)));
+        waveformSlider.setAttribute('aria-valuetext', `${formatTime(current)} / ${formatTime(duration)}`);
     } else {
         audioTime.textContent = formatTime(currentAudioData ? currentAudioData.length / SAMPLE_RATE : 0);
     }
+}
+
+function setPlayIcon(playing) {
+    playBtn.querySelector('.play-icon').style.display = playing ? 'none' : 'block';
+    playBtn.querySelector('.pause-icon').style.display = playing ? 'block' : 'none';
+    playBtn.setAttribute('aria-label', playing ? '暫停' : '播放');
 }
 
 // Toggle play/pause
 function togglePlayback() {
     if (audioPlayer.paused) {
         audioPlayer.play();
-        playBtn.querySelector('.play-icon').style.display = 'none';
-        playBtn.querySelector('.pause-icon').style.display = 'block';
+        setPlayIcon(true);
     } else {
         audioPlayer.pause();
-        playBtn.querySelector('.play-icon').style.display = 'block';
-        playBtn.querySelector('.pause-icon').style.display = 'none';
+        setPlayIcon(false);
         // Stop transcription if running
         if (!transcriptionAborted && transcribeBtn.disabled) {
             transcriptionAborted = true;
@@ -617,47 +695,81 @@ function seekAudio(event) {
 // Copy to clipboard
 async function copyToClipboard() {
     try {
-        await navigator.clipboard.writeText(outputText.textContent);
-        // Brief visual feedback via title attribute
-        const originalTitle = copyBtn.title;
-        copyBtn.title = '已複製！';
-        setTimeout(() => {
-            copyBtn.title = originalTitle;
-        }, 2000);
+        await navigator.clipboard.writeText(transcriptAsText());
+        showToast('已複製文字');
     } catch (error) {
         console.error('Copy failed:', error);
+        showToast('無法複製。請選取文字後按 Ctrl+C。');
     }
 }
 
-function downloadTranscript() {
-    // Convert <br> to newlines and strip other HTML
-    const text = outputText.innerHTML
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<[^>]+>/g, '');
-    if (!text) return;
+function transcriptAsText() {
+    if (transcriptSegments.length) {
+        return transcriptSegments.map((seg) => `[${formatTimestamp(seg.start)}] ${seg.text}`).join('\n');
+    }
+    return outputText.innerText.trim();
+}
 
-    const blob = new Blob([text], { type: 'text/plain' });
+// SubRip timestamp: HH:MM:SS,mmm
+function srtTime(seconds) {
+    const ms = Math.max(0, Math.round(seconds * 1000));
+    const pad = (n, w = 2) => String(n).padStart(w, '0');
+    return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)},${pad(ms % 1000, 3)}`;
+}
+
+function transcriptAsSrt() {
+    return transcriptSegments.map((seg, i) =>
+        `${i + 1}\n${srtTime(seg.start)} --> ${srtTime(seg.end)}\n${seg.text}\n`
+    ).join('\n');
+}
+
+function saveFile(content, filename, type) {
+    const blob = new Blob([content], { type });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'transcript.txt';
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+}
 
-    // Brief visual feedback
-    const originalTitle = downloadBtn.title;
-    downloadBtn.title = '已下載！';
-    setTimeout(() => {
-        downloadBtn.title = originalTitle;
-    }, 2000);
+function downloadTranscript() {
+    const text = transcriptAsText();
+    if (!text) return;
+    saveFile(text, 'transcript.txt', 'text/plain;charset=utf-8');
+    showToast('已下載 transcript.txt');
+}
+
+function downloadSrt() {
+    if (!transcriptSegments.length) return;
+    saveFile(transcriptAsSrt(), 'transcript.srt', 'application/x-subrip;charset=utf-8');
+    showToast('已下載字幕檔 transcript.srt');
+}
+
+function setExportEnabled(enabled) {
+    copyBtn.disabled = !enabled;
+    downloadBtn.disabled = !enabled;
+    srtBtn.disabled = !enabled;
 }
 
 function clearAudio() {
+    // Keep a snapshot so the user can undo within the toast window
+    const snapshot = {
+        audioData: currentAudioData,
+        src: audioPlayer.src,
+        html: outputText.innerHTML,
+        segments: transcriptSegments,
+        transcriptVisible: transcriptCard.style.display !== 'none',
+    };
+    if (!snapshot.audioData) return;
+    transcriptionAborted = true;
+    setPlayIcon(false);
+
     // Stop any playback
     audioPlayer.pause();
-    audioPlayer.src = '';
+    audioPlayer.removeAttribute('src');
 
     // Reset audio state
     currentAudioData = null;
@@ -675,6 +787,8 @@ function clearAudio() {
     const ctx = waveformCanvas.getContext('2d');
     ctx.clearRect(0, 0, waveformCanvas.width, waveformCanvas.height);
 
+    updateProgress(0, '');
+
     // Reset time display
     audioTime.textContent = '0:00';
 
@@ -685,8 +799,135 @@ function clearAudio() {
     audioFile.value = '';
 
     // Update status
-    setStatus('ready', '準備就緒');
+    setStatus('ready', '準備就緒 - 請錄音或上傳音檔');
+    showToast('已移除音檔', {
+        actionLabel: '復原',
+        duration: 6000,
+        onAction: () => restoreAudio(snapshot),
+    });
 }
+
+function restoreAudio(snapshot) {
+    currentAudioData = snapshot.audioData;
+    audioPlayer.src = snapshot.src;
+    audioPreview.style.display = 'flex';
+    transcribeSection.style.display = 'flex';
+    transcribeBtn.disabled = !model;
+    transcriptSegments = snapshot.segments;
+    outputText.innerHTML = snapshot.html;
+    transcriptCard.style.display = snapshot.transcriptVisible ? 'block' : 'none';
+    setExportEnabled(transcriptSegments.length > 0);
+    drawWaveform();
+    updateAudioTime();
+    setStatus('ready', '已復原音檔');
+}
+
+// ---------- Live "meadow" while recording ([frontend-design]: motion that answers the user's action) ----------
+let meadowCtx = null;
+let meadowRaf = null;
+let meadowStartedAt = 0;
+let meadowAudioCtx = null;
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+function startMeadow(stream) {
+    meadow.hidden = false;
+    meadowStartedAt = performance.now();
+    recTimer.textContent = '0:00';
+    try {
+        meadowAudioCtx = new AudioContext();
+        const source = meadowAudioCtx.createMediaStreamSource(stream);
+        const analyser = meadowAudioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.75;
+        source.connect(analyser);
+        meadowCtx = analyser;
+    } catch (e) {
+        console.warn('Analyser unavailable:', e);
+        meadowCtx = null;
+    }
+    const bins = meadowCtx ? new Uint8Array(meadowCtx.frequencyBinCount) : null;
+    const tick = () => {
+        recTimer.textContent = formatTime((performance.now() - meadowStartedAt) / 1000);
+        if (bins) meadowCtx.getByteFrequencyData(bins);
+        drawMeadow(bins);
+        meadowRaf = requestAnimationFrame(tick);
+    };
+    tick();
+}
+
+function stopMeadow() {
+    cancelAnimationFrame(meadowRaf);
+    meadowRaf = null;
+    meadowCtx = null;
+    meadowAudioCtx?.close();
+    meadowAudioCtx = null;
+    meadow.hidden = true;
+}
+
+// Grass blades whose height follows the voice spectrum and that lean a little with time
+function drawMeadow(bins) {
+    const canvas = meadowCanvas;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) return;
+    if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const blades = Math.max(24, Math.floor(w / 9));
+    const t = performance.now() / 1000;
+    for (let i = 0; i < blades; i++) {
+        // voice energy concentrates in the lower bins — sample the first ~60%
+        const level = bins ? bins[Math.floor((i / blades) * bins.length * 0.6)] / 255 : 0;
+        const base = 0.16 + 0.08 * Math.sin(i * 1.7);           // resting meadow
+        const bladeH = h * Math.min(0.96, base + level * 0.85);
+        const sway = reduceMotion.matches ? 0 : Math.sin(t * 2.2 + i * 0.45) * (2 + level * 7);
+        const x = (i + 0.5) * (w / blades);
+        const hue = 128 - level * 70;                             // green → warm amber as you speak louder
+        ctx.strokeStyle = `hsl(${hue} ${dark ? 38 : 34}% ${dark ? 58 - level * 8 : 42 + level * 8}%)`;
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(x, h);
+        ctx.quadraticCurveTo(x, h - bladeH * 0.55, x + sway, h - bladeH);
+        ctx.stroke();
+    }
+}
+
+// ---------- Keyboard support ----------
+function isTypingTarget(el) {
+    return el && (el.tagName === 'INPUT' && el.type !== 'checkbox' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+}
+
+document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(document.activeElement)) return;
+    if ((e.key === 'r' || e.key === 'R') && !recordBtn.disabled) {
+        e.preventDefault();
+        toggleRecording();
+    }
+});
+
+// Waveform is a role="slider": arrows seek ±5 s, Home/End jump
+waveformSlider.addEventListener('keydown', (e) => {
+    const duration = audioPlayer.duration;
+    if (!duration) return;
+    const step = { ArrowRight: 5, ArrowUp: 5, ArrowLeft: -5, ArrowDown: -5 }[e.key];
+    if (step !== undefined) {
+        audioPlayer.currentTime = Math.min(duration, Math.max(0, audioPlayer.currentTime + step));
+    } else if (e.key === 'Home') {
+        audioPlayer.currentTime = 0;
+    } else if (e.key === 'End') {
+        audioPlayer.currentTime = duration;
+    } else if (e.key === ' ' || e.key === 'Enter') {
+        togglePlayback();
+    } else {
+        return;
+    }
+    e.preventDefault();
+    updateAudioTime();
+});
 
 // Event listeners
 recordBtn.addEventListener('click', toggleRecording);
@@ -696,9 +937,11 @@ audioFile.addEventListener('change', handleFileUpload);
 playBtn.addEventListener('click', togglePlayback);
 waveformCanvas.addEventListener('click', seekAudio);
 audioPlayer.addEventListener('timeupdate', updateAudioTime);
+// Keep the play/pause icon honest even when playback is paused elsewhere (media keys, end of transcription)
+audioPlayer.addEventListener('play', () => setPlayIcon(true));
+audioPlayer.addEventListener('pause', () => setPlayIcon(false));
 audioPlayer.addEventListener('ended', () => {
-    playBtn.querySelector('.play-icon').style.display = 'block';
-    playBtn.querySelector('.pause-icon').style.display = 'none';
+    setPlayIcon(false);
     waveformProgress.style.width = '0%';
 });
 
@@ -707,6 +950,10 @@ window.addEventListener('resize', drawWaveform);
 transcribeBtn.addEventListener('click', transcribe);
 copyBtn.addEventListener('click', copyToClipboard);
 downloadBtn.addEventListener('click', downloadTranscript);
+srtBtn.addEventListener('click', downloadSrt);
+promptSelect.addEventListener('change', syncTaskToUrl);
+restoreTaskFromUrl();
+setExportEnabled(false);
 clearBtn.addEventListener('click', clearAudio);
 
 // Drag and drop on input card

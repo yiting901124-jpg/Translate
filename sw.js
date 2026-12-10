@@ -1,4 +1,4 @@
-const CACHE_NAME = 'forest-voice-pwa-v1';
+const CACHE_NAME = 'forest-voice-pwa-v2';
 
 const PRECACHE_ASSETS = [
   './',
@@ -14,7 +14,8 @@ const PRECACHE_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(PRECACHE_ASSETS);
+      // Cache each asset on its own: one missing file (e.g. silero_vad.onnx) must not abort the whole install
+      return Promise.allSettled(PRECACHE_ASSETS.map((asset) => cache.add(asset)));
     }).then(() => self.skipWaiting())
   );
 });

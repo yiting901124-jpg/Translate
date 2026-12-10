@@ -16,6 +16,12 @@ Browser-based speech recognition and translation using IBM Granite Speech 5.0 2B
 
 **Your audio and transcription never leave your device.**
 
+## 🌱 Skill 增強（課程作業）
+
+參考 [anthropics/skills · frontend-design](https://github.com/anthropics/skills/tree/main/skills/frontend-design)、[vercel-labs/agent-skills · web-design-guidelines](https://github.com/vercel-labs/agent-skills/tree/main/skills/web-design-guidelines)、[anthropics/skills · webapp-testing](https://github.com/anthropics/skills/tree/main/skills/webapp-testing) 增強本作品：錄音時的「聆聽之森」即時音量草地、SRT 字幕下載、清除可復原、鍵盤操作與無障礙修正、Playwright 自動測試。完整說明與截圖見 [docs/SKILLS-REPORT.md](docs/SKILLS-REPORT.md)。
+
+![](docs/screenshots/03-transcript.png)
+
 ## Features
 
 - **Speech-to-Text**: Transcribe audio in multiple languages
@@ -25,6 +31,7 @@ Browser-based speech recognition and translation using IBM Granite Speech 5.0 2B
 - **Audio Input**: Record from microphone or upload/drag-and-drop audio files
 - **Real-time Sync**: Transcript appears synchronized with audio playback
 - **Streaming Output**: Partial results displayed as tokens are generated
+- **Subtitle Export**: Download the transcript as `.srt` with per-segment timecodes
 - **Fully Client-Side**: All processing happens in your browser using WebGPU
 
 ## Browser Requirements
