@@ -1,21 +1,60 @@
 name: Sync to Hugging Face Space
 
+# Uploads the web app files to https://huggingface.co/spaces/yiting1124/Demo2
+# on every push to main (or manually from the Actions tab).
+#
+# Setup (once): GitHub repo → Settings → Secrets and variables → Actions →
+#   New repository secret, name: HF_TOKEN, value: a Hugging Face token with "write" access
+#   (https://huggingface.co/settings/tokens).
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+env:
+  HF_SPACE: yiting1124/Demo2
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          lfs: true
 
-      - name: Push to Hugging Face Space
+      - name: Check HF_TOKEN secret
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          git push --force https://<你的HF帳號>:$HF_TOKEN@huggingface.co/spaces/<你的HF帳號>/<你的Space名稱> main
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::HF_TOKEN secret is missing. Add it under Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+      - name: Collect web app files
+        run: |
+          mkdir space
+          # Same file set push.ps1 uploads, plus the PWA files
+          cp index.html style.css app.js punctuator.js vad.js sw.js manifest.webmanifest README.md space/
+          # The VAD model is only uploaded if it is committed to this repo
+          if [ -f silero_vad.onnx ]; then cp silero_vad.onnx space/; fi
+          ls -la space
+
+      - name: Upload to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          pip install --quiet "huggingface_hub>=0.24"
+          python - <<'EOF'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          # upload_folder adds/updates files only; files that exist only on the Space are kept
+          info = api.upload_folder(
+              folder_path="space",
+              repo_id=os.environ["HF_SPACE"],
+              repo_type="space",
+              commit_message=f"Sync from GitHub {os.environ['GITHUB_SHA'][:7]}",
+          )
+          print("Uploaded:", info.commit_url)
+          EOF
